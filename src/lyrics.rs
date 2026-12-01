@@ -337,9 +337,25 @@ pub fn fetch(track: &str, artist: &str, duration_secs: f64) -> Result<Lyrics, Fe
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Skip {None,Netease,QqMusic}
+enum Skip {None,Netease,QqMusic,Kugou}
 
-/// 通用在线查询：网易云 → QQ 音乐 → LRCLIB，任一来源有同步歌词即返回；已查过的来源可跳过。
+/// 候选筛选级别：先按「歌名+歌手+时长」，全部落空后放宽到「歌名+时长」，再放宽到「只歌名」。
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)]
+enum MatchLevel {Strict,TitleDuration,TitleOnly}
+impl MatchLevel {
+    fn label(self)->&'static str {
+        match self {Self::Strict=>"歌名+歌手+时长",Self::TitleDuration=>"歌名+时长",Self::TitleOnly=>"仅歌名"}
+    }
+}
+
+/// 酷狗在线取词需要三个域名；本机测试时可以让三者指向同一个模拟服务器。
+#[derive(Clone,Copy)]
+struct KugouEndpoints<'a>{search:&'a str,key:&'a str,download:&'a str}
+fn kugou_live()->KugouEndpoints<'static>{
+    KugouEndpoints{search:"https://mobileservice.kugou.com",key:"https://krcs.kugou.com",download:"https://lyrics.kugou.com"}
+}
+
+/// 通用在线查询：QQ 音乐 → 网易云 → 酷狗 → LRCLIB，任一来源有同步歌词即返回；已查过的来源可跳过。
 fn fetch_online(track:&str,artist:&str,duration_secs:f64,skip:Skip)->Result<Lyrics,FetchError> {
     fetch_online_detail(track,artist,duration_secs,skip).0
 }
@@ -353,7 +369,8 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
     if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
     let netease=(skip!=Skip::Netease).then_some("https://music.163.com");
     let qq=(skip!=Skip::QqMusic).then_some("https://c.y.qq.com");
-    let (result,failed)=fetch_with_sources_detail(netease,qq,Some("https://lrclib.net"),track,artist,duration_secs);
+    let kugou=(skip!=Skip::Kugou).then_some(kugou_live());
+    let (result,failed)=fetch_with_sources_detail_all(netease,qq,kugou,Some("https://lrclib.net"),track,artist,duration_secs);
     match &result {
         // 罗马音版本照常显示，但不缓存，下次仍尝试找原文。
         Ok(lyrics) if lyrics.synced=>{if !romanized(track,lyrics){write_cache(&path,lyrics);}},
@@ -417,9 +434,16 @@ pub(crate) fn bare_title(title:&str)->String {
 }
 
 /// 在线找词：先按播放器给的歌名、歌手找；落空时再按两种兜底各试一次——
-/// 歌手为空时从标题里拆出歌手（两种顺序），以及去掉节目 / 版本标注（只在有时长时，靠时长校验避免套错版本）。
-/// 有来源断网或限流时不再追加尝试，免得一首歌放大成多倍请求。
 fn fetch_with_sources_detail(netease:Option<&str>,qq:Option<&str>,lrclib:Option<&str>,track:&str,artist:&str,duration:f64)->(Result<Lyrics,FetchError>,bool) {
+    fetch_with_sources_detail_all(netease,qq,None,lrclib,track,artist,duration)
+}
+
+/// 歌手为空时从标题里拆出歌手（两种顺序），以及去掉节目 / 版本标注（只在有时长时，靠时长校验避免套错版本）。
+/// 全部用严格条件查不到时，依次放宽到「歌名+时长」和「仅歌名」；有来源断网或限流则立即返回，不再追加请求。
+fn fetch_with_sources_detail_all(
+    netease:Option<&str>,qq:Option<&str>,kugou:Option<KugouEndpoints<'_>>,lrclib:Option<&str>,
+    track:&str,artist:&str,duration:f64,
+)->(Result<Lyrics,FetchError>,bool) {
     let mut attempts=vec![(track.to_owned(),artist.to_owned())];
     if artist.trim().is_empty() {
         if let Some((left,right))=split_title_artist(track) {attempts.push((left.clone(),right.clone()));attempts.push((right,left));}
@@ -427,26 +451,38 @@ fn fetch_with_sources_detail(netease:Option<&str>,qq:Option<&str>,lrclib:Option<
     let bare=bare_title(track);
     if duration>0.0 && bare!=track.trim() {attempts.push((bare,artist.to_owned()));}
     let mut best:Option<Result<Lyrics,FetchError>>=None;
-    for (index,(title,singer)) in attempts.into_iter().enumerate() {
-        if index>0 {trace(||format!("兜底:{title} - {}",if singer.is_empty(){"（无歌手）"}else{&singer}));}
-        let (result,failed)=fetch_with_sources_once(netease,qq,lrclib,&title,&singer,duration);
-        if failed || result.as_ref().is_ok_and(|lyrics|lyrics.synced) {return (result,failed);}
-        // 纯文本先留着，继续找同步版本；都没有时用第一份纯文本。
-        if best.as_ref().is_none_or(|kept|kept.is_err() && result.is_ok()) {best=Some(result);}
+    for level in [MatchLevel::Strict,MatchLevel::TitleDuration,MatchLevel::TitleOnly] {
+        if level!=MatchLevel::Strict {trace(||format!("降级筛选:{}",level.label()));}
+        let mut level_best:Option<Result<Lyrics,FetchError>>=None;
+        for (index,(title,singer)) in attempts.iter().enumerate() {
+            if index>0 && level==MatchLevel::Strict {trace(||format!("兜底:{title} - {}",if singer.is_empty(){"（无歌手）"}else{singer}));}
+            let (result,failed)=fetch_with_sources_once(netease,qq,kugou,lrclib,title,singer,duration,level);
+            if failed {return (result,true);}
+            if result.as_ref().is_ok_and(|lyrics|lyrics.synced) {return (result,false);}
+            // 纯文本先留着，继续找同步版本；都没有时用第一份纯文本。
+            if level_best.as_ref().is_none_or(|kept|kept.is_err() && result.is_ok()) {level_best=Some(result);}
+        }
+        if best.as_ref().is_none_or(|kept|kept.is_err() && level_best.as_ref().is_some_and(|r|r.is_ok())) {best=level_best;}
     }
     (best.unwrap_or(Err(FetchError::NotFound)),false)
 }
 
-/// 按顺序尝试，命中同步歌词立即停止；全部只有纯文本时取第一个，网络类错误优先于「未找到」上报以便重试。
-/// 第二个返回值表示是否有来源失败（断网、限流、响应异常），这时结果不能当作「确认没有」缓存。
-fn fetch_with_sources_once(netease:Option<&str>,qq:Option<&str>,lrclib:Option<&str>,track:&str,artist:&str,duration:f64)->(Result<Lyrics,FetchError>,bool) {
+/// 按 QQ 音乐 → 网易云 → 酷狗 → LRCLIB 尝试，命中同步歌词立即停止；全部只有纯文本时取第一个。
+/// 网络类错误优先于「未找到」上报以便重试。第二个返回值表示是否有来源失败，这时结果不能当作「确认没有」缓存。
+fn fetch_with_sources_once(
+    netease:Option<&str>,qq:Option<&str>,kugou:Option<KugouEndpoints<'_>>,lrclib:Option<&str>,
+    track:&str,artist:&str,duration:f64,level:MatchLevel,
+)->(Result<Lyrics,FetchError>,bool) {
     let mut plain=None;
     let mut transliterated=None;
     let mut failure=None;
-    let attempts:[(&str,Option<&str>,fn(&str,&str,&str,f64)->Result<Lyrics,FetchError>);3]=[("网易云",netease,fetch_netease),("QQ音乐",qq,fetch_qqmusic),("LRCLIB",lrclib,fetch_from)];
-    for (name,base,fetch) in attempts {
-        let Some(base)=base else{continue;};
-        let result=fetch(base,track,artist,duration);
+    let mut attempts:Vec<(&str,Box<dyn Fn(&str,&str,f64,MatchLevel)->Result<Lyrics,FetchError> + '_>)>=Vec::new();
+    if let Some(base)=qq {attempts.push(("QQ音乐",Box::new(move|t,a,d,l|fetch_qqmusic_level(base,t,a,d,l))));}
+    if let Some(base)=netease {attempts.push(("网易云",Box::new(move|t,a,d,l|fetch_netease_level(base,t,a,d,l))));}
+    if let Some(base)=kugou {attempts.push(("酷狗",Box::new(move|t,a,d,l|fetch_kugou_level(base,t,a,d,l))));}
+    if let Some(base)=lrclib {attempts.push(("LRCLIB",Box::new(move|t,a,d,l|fetch_from_level(base,t,a,d,l))));}
+    for (name,fetch) in attempts {
+        let result=fetch(track,artist,duration,level);
         let roman=result.as_ref().is_ok_and(|lyrics|lyrics.synced && romanized(track,lyrics));
         trace(||format!("{name}:{}{}",outcome(&result),if roman{"(罗马音)"}else{""}));
         match result {
@@ -525,34 +561,50 @@ fn credit_match(played:&(String,Vec<String>),track:&str,candidate:&(String,Vec<S
 }
 
 fn netease_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration:f64)->Vec<u64> {
+    netease_candidates_level(items,track,artist,duration,MatchLevel::Strict)
+}
+
+/// 严格级别要求歌名、歌手、时长都对得上；降级后只校验歌名，时长按级别决定是否保留。
+fn netease_candidates_level(items:&[serde_json::Value],track:&str,artist:&str,duration:f64,level:MatchLevel)->Vec<u64> {
     let title=normalized(track);
     let identity=song_identity(track,artist);
     let mut matches=Vec::new();
     for lead_only in [false,true] {
-    if !matches.is_empty() {break;}
-    for item in items {
-        let Some(id)=item.get("id").and_then(|v|v.as_u64()) else{continue;};
-        let name=item.get("name").and_then(|v|v.as_str()).unwrap_or_default();
-        let exact=normalized(name)==title;
-        let artists=item.get("artists").or_else(||item.get("ar")).and_then(|v|v.as_array());
-        let Some(artists)=artists else{continue;};
-        let names=artists.iter().filter_map(|a|a.get("name")?.as_str()).collect::<Vec<_>>().join("、");
-        if !credit_match(&identity,track,&song_identity(name,&names),lead_only){continue;}
-        let candidate_duration=item.get("duration").or_else(||item.get("dt")).and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
-        let difference=if duration>0.0 {(candidate_duration-duration).abs()}else{0.0};
-        if duration>0.0 && difference>(duration*0.03).max(10.0){continue;}
-        matches.push((id,!exact,difference));
+        if level!=MatchLevel::Strict && lead_only {break;}
+        if !matches.is_empty() {break;}
+        for item in items {
+            let Some(id)=item.get("id").and_then(|v|v.as_u64()) else{continue;};
+            let name=item.get("name").and_then(|v|v.as_str()).unwrap_or_default();
+            let exact=normalized(name)==title;
+            let artists=item.get("artists").or_else(||item.get("ar")).and_then(|v|v.as_array());
+            let Some(artists)=artists else{continue;};
+            let names=artists.iter().filter_map(|a|a.get("name")?.as_str()).collect::<Vec<_>>().join("、");
+            let candidate=song_identity(name,&names);
+            let credit_ok=if level==MatchLevel::Strict {credit_match(&identity,track,&candidate,lead_only)} else {identity.0==candidate.0};
+            if !credit_ok {continue;}
+            let candidate_duration=item.get("duration").or_else(||item.get("dt")).and_then(|v|v.as_f64()).unwrap_or_default()/1000.0;
+            let difference=if duration>0.0 {(candidate_duration-duration).abs()}else{0.0};
+            if level!=MatchLevel::TitleOnly && duration>0.0 && difference>(duration*0.03).max(10.0){continue;}
+            let credit_rank=if credit_match(&identity,track,&candidate,false){0}else{1};
+            matches.push((id,!exact,difference,credit_rank));
+        }
     }
-    }
-    matches.sort_by(|a,b|a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)));
-    matches.into_iter().map(|(id,_,_)|id).take(3).collect()
+    matches.sort_by(|a,b|a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)));
+    matches.into_iter().map(|(id,_,_,_)|id).take(3).collect()
 }
 
 fn fetch_netease(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,FetchError> {
+    fetch_netease_level(base,track,artist,duration,MatchLevel::Strict)
+}
+
+fn fetch_netease_level(base:&str,track:&str,artist:&str,duration:f64,level:MatchLevel)->Result<Lyrics,FetchError> {
+    if track.trim().is_empty(){return Err(FetchError::IncompleteMetadata);}
     let (query_title,query_artist)=search_terms(track,artist);
+    let query_artist=if level==MatchLevel::Strict {query_artist}else{String::new()};
+    let queries=if query_artist.is_empty(){vec![query_title.clone()]}else{vec![format!("{query_title} {query_artist}"),query_title.clone()]};
     let mut candidates=Vec::new();
-    // 「歌名 歌手」搜不到时再只按歌名搜一次：多歌手、译名歌手常让组合关键词落空，匹配仍校验歌手和时长。
-    for (i,query) in [format!("{query_title} {query_artist}"),query_title.clone()].into_iter().enumerate() {
+    // 「歌名 歌手」搜不到时再只按歌名搜一次：多歌手、译名歌手常让组合关键词落空，匹配仍按级别校验。
+    for (i,query) in queries.into_iter().enumerate() {
         let url=format!("{base}/api/search/get/web?s={}&type=1&limit=30",urlencode(&query));
         let result=match request_json(&url,base){Ok(result)=>result,Err(error) if i==0=>return Err(error),Err(_)=>break};
         if result.get("code").and_then(|v|v.as_i64())!=Some(200){
@@ -560,7 +612,7 @@ fn fetch_netease(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,F
             break;
         }
         let items=result.pointer("/result/songs").and_then(|v|v.as_array()).cloned().unwrap_or_default();
-        candidates=netease_candidates(&items,track,artist,duration);
+        candidates=netease_candidates_level(&items,track,artist,duration,level);
         if !candidates.is_empty(){break;}
     }
     let mut plain=None;
@@ -606,26 +658,35 @@ fn lyrics_from_text(raw:&str)->Lyrics {
 }
 
 fn qq_candidates(items:&[serde_json::Value],track:&str,artist:&str,duration:f64)->Vec<String> {
-    // 统一字段后复用严格匹配，保留歌手、版本与时长约束。
+    qq_candidates_level(items,track,artist,duration,MatchLevel::Strict)
+}
+
+fn qq_candidates_level(items:&[serde_json::Value],track:&str,artist:&str,duration:f64,level:MatchLevel)->Vec<String> {
+    // 统一字段后复用候选匹配，降级时同样只校验歌名或歌名+时长。
     let candidates:Vec<_>=items.iter().enumerate().map(|(i,item)|serde_json::json!({
         "id":i,"name":item["songname"],"artists":item["singer"],
         "duration":item["interval"].as_f64().unwrap_or_default()*1000.0,
     })).collect();
-    netease_candidates(&candidates,track,artist,duration).into_iter().filter_map(|i|
+    netease_candidates_level(&candidates,track,artist,duration,level).into_iter().filter_map(|i|
         items[i as usize]["songmid"].as_str().filter(|mid|!mid.is_empty() && mid.bytes().all(|b|b.is_ascii_alphanumeric())).map(str::to_owned)
     ).collect()
 }
 
 fn fetch_qqmusic(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,FetchError> {
+    fetch_qqmusic_level(base,track,artist,duration,MatchLevel::Strict)
+}
+
+fn fetch_qqmusic_level(base:&str,track:&str,artist:&str,duration:f64,level:MatchLevel)->Result<Lyrics,FetchError> {
     if track.trim().is_empty() || artist.trim().is_empty(){return Err(FetchError::IncompleteMetadata);}
     let (query_title,query_artist)=search_terms(track,artist);
-    let query=urlencode(&format!("{query_title} {query_artist}"));
+    let query_artist=if level==MatchLevel::Strict {query_artist}else{String::new()};
+    let query=urlencode(format!("{query_title} {query_artist}").trim());
     let result=request_json_with_retry(&format!("{base}/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=12"),"https://y.qq.com/",true)?;
     if result["code"].as_i64()!=Some(0){return Err(FetchError::Unavailable("QQ 音乐搜索未成功".into()));}
     let items=result.pointer("/data/song/list").and_then(|v|v.as_array()).ok_or_else(||FetchError::InvalidResponse("QQ 音乐未返回歌曲列表".into()))?;
     let mut plain=None;
     let mut failure=FetchError::NotFound;
-    for mid in qq_candidates(items,track,artist,duration) {
+    for mid in qq_candidates_level(items,track,artist,duration,level) {
         let result=match request_json_with_retry(&format!("{base}/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={mid}&format=json&nobase64=1"),"https://y.qq.com/",true) {
             Ok(result)=>result,
             Err(error)=>{failure=error;continue;},
@@ -640,11 +701,74 @@ fn fetch_qqmusic(base:&str,track:&str,artist:&str,duration:f64)->Result<Lyrics,F
     plain.ok_or(failure)
 }
 
+/// 酷狗搜索结果的 filename 通常是「歌手 - 歌名」，统一字段后复用候选匹配。
+fn kugou_candidates_level(items:&[serde_json::Value],track:&str,artist:&str,duration:f64,level:MatchLevel)->Vec<String> {
+    let rows:Vec<serde_json::Value>=items.iter().enumerate().map(|(i,item)|{
+        let filename=item.get("filename").and_then(|v|v.as_str()).unwrap_or_default();
+        let (singer,name)=filename.split_once(" - ").unwrap_or((item.get("singername").and_then(|v|v.as_str()).unwrap_or_default(),filename));
+        serde_json::json!({
+            "id":i,"name":name,"artists":[{"name":singer}],
+            "duration":item.get("duration").and_then(|v|v.as_f64()).unwrap_or_default()*1000.0,
+        })
+    }).collect();
+    netease_candidates_level(&rows,track,artist,duration,level).into_iter().filter_map(|i|
+        items[i as usize].get("hash").and_then(|v|v.as_str())
+            .filter(|hash|!hash.is_empty() && hash.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned)
+    ).collect()
+}
+
+/// 酷狗在线取词：搜索歌曲 hash → 取歌词 id/accesskey → 下载 base64 的 LRC。
+fn fetch_kugou_level(base:KugouEndpoints<'_>,track:&str,artist:&str,duration:f64,level:MatchLevel)->Result<Lyrics,FetchError> {
+    if track.trim().is_empty(){return Err(FetchError::IncompleteMetadata);}
+    let (query_title,query_artist)=search_terms(track,artist);
+    let query_artist=if level==MatchLevel::Strict {query_artist}else{String::new()};
+    let query=urlencode(format!("{query_title} {query_artist}").trim());
+    let url=format!("{}/api/v3/lyric/search?version=9108&highlight=1&keyword={query}&plat=0&pagesize=20&area_code=1&page=1&with_res_tag=1",base.search);
+    let body=request_kugou_json(&url)?;
+    let Some(items)=body.pointer("/data/info").and_then(|v|v.as_array()) else{return Err(FetchError::InvalidResponse("酷狗未返回歌曲列表".into()));};
+    let hashes=kugou_candidates_level(items,track,artist,duration,level);
+    let mut plain=None;
+    let mut failure=FetchError::NotFound;
+    for hash in hashes {
+        let url=format!("{}/search?ver=1&man=yes&client=mobi&keyword=&duration=&hash={hash}&album_audio_id=",base.key);
+        let keys=match request_kugou_json(&url){Ok(keys)=>keys,Err(error)=>{failure=error;continue;}};
+        let Some(candidates)=keys.get("candidates").and_then(|v|v.as_array()) else{continue;};
+        for candidate in candidates.iter().take(3) {
+            let (Some(id),Some(accesskey))=(candidate.get("id").and_then(|v|v.as_str()),candidate.get("accesskey").and_then(|v|v.as_str())) else{continue;};
+            let url=format!("{}/download?ver=1&client=pc&id={id}&accesskey={accesskey}&fmt=lrc&charset=utf8",base.download);
+            let result=match request_kugou_json(&url){Ok(result)=>result,Err(error)=>{failure=error;continue;}};
+            if result.get("status").and_then(|v|v.as_i64())!=Some(200){failure=FetchError::Unavailable("酷狗取词未成功".into());continue;}
+            let Some(content)=result.get("content").and_then(|v|v.as_str()).filter(|s|!s.is_empty()) else{continue;};
+            use base64::Engine;
+            let bytes=match base64::engine::general_purpose::STANDARD.decode(content){Ok(bytes)=>bytes,Err(_)=>{failure=FetchError::InvalidResponse("酷狗歌词内容解码失败".into());continue;}};
+            let raw=match String::from_utf8(bytes){Ok(raw)=>raw,Err(_)=>{failure=FetchError::InvalidResponse("酷狗歌词不是 UTF-8".into());continue;}};
+            if raw.len()>MAX_TEXT{rejected_lyrics();failure=FetchError::InvalidResponse("酷狗歌词超过大小上限".into());continue;}
+            let lyrics=lyrics_from_text(&raw);
+            if lyrics.synced{return Ok(lyrics);}
+            if plain.is_none(){plain=Some(lyrics);}
+        }
+    }
+    plain.ok_or(failure)
+}
+
 fn request_json(url:&str,referer:&str)->Result<serde_json::Value,FetchError> {
     request_json_with_retry(url,referer,false)
 }
 
 fn request_json_with_retry(url:&str,referer:&str,retry:bool)->Result<serde_json::Value,FetchError> {
+    let text=request_text_with_retry(url,referer,retry)?;
+    serde_json::from_str(&text).map_err(|e|FetchError::InvalidResponse(e.to_string()))
+}
+
+/// 酷狗搜索接口在 JSON 外包裹注释标记，先读文本再剥掉标记。
+fn request_kugou_json(url:&str)->Result<serde_json::Value,FetchError> {
+    let text=request_text_with_retry(url,"https://www.kugou.com/",false)?;
+    let start=text.find('{').ok_or_else(||FetchError::InvalidResponse("酷狗响应缺少 JSON".into()))?;
+    let end=text.rfind('}').filter(|end|*end>start).ok_or_else(||FetchError::InvalidResponse("酷狗响应 JSON 不完整".into()))?;
+    serde_json::from_str(&text[start..=end]).map_err(|e|FetchError::InvalidResponse(e.to_string()))
+}
+
+fn request_text_with_retry(url:&str,referer:&str,retry:bool)->Result<String,FetchError> {
     let request=ureq::get(url)
         .set("User-Agent",concat!("Daozai/",env!("CARGO_PKG_VERSION")," (Windows)"))
         .set("Referer",referer)
@@ -661,7 +785,7 @@ fn request_json_with_retry(url:&str,referer:&str,retry:bool)->Result<serde_json:
     let mut text=String::new();
     response.into_reader().take((2*MAX_TEXT+1)as u64).read_to_string(&mut text).map_err(|e|FetchError::InvalidResponse(e.to_string()))?;
     if text.len()>2*MAX_TEXT{rejected_lyrics();return Err(FetchError::InvalidResponse("歌词响应超过大小上限".into()));}
-    serde_json::from_str(&text).map_err(|e|FetchError::InvalidResponse(e.to_string()))
+    Ok(text)
 }
 
 fn clean_title(track:&str)->String {
@@ -671,24 +795,34 @@ fn clean_title(track:&str)->String {
 }
 
 fn fetch_from(base:&str,track:&str,artist:&str,duration_secs:f64)->Result<Lyrics,FetchError> {
+    fetch_from_level(base,track,artist,duration_secs,MatchLevel::Strict)
+}
+
+fn fetch_from_level(base:&str,track:&str,artist:&str,duration_secs:f64,level:MatchLevel)->Result<Lyrics,FetchError> {
     if track.trim().is_empty() {
         return Err(FetchError::NotFound);
     }
     let identity=song_identity(track,artist);
     let (query_title,query_artist)=search_terms(track,artist);
+    let query_artist=if level==MatchLevel::Strict {query_artist}else{String::new()};
     let items=search(base,&query_title,&query_artist)?;
-    lyrics_from_items(&lrclib_matches(items,track,&identity),track,duration_secs)
+    lyrics_from_items_level(&lrclib_matches_level(items,track,&identity,level),track,duration_secs,level)
 }
 
-/// LRCLIB 候选：先要求歌手完全相同，没有时再允许「播放器只报主艺人」的合唱署名。
 fn lrclib_matches(items:Vec<serde_json::Value>,track:&str,identity:&(String,Vec<String>))->Vec<serde_json::Value> {
+    lrclib_matches_level(items,track,identity,MatchLevel::Strict)
+}
+
+/// LRCLIB 候选：严格时先要求歌手完全相同，再允许「播放器只报主艺人」；降级后只校验歌名。
+fn lrclib_matches_level(items:Vec<serde_json::Value>,track:&str,identity:&(String,Vec<String>),level:MatchLevel)->Vec<serde_json::Value> {
     let pick=|lead_only|items.iter().filter(|item|{
         let name=item.get("trackName").and_then(|v|v.as_str()).unwrap_or_default();
         let singer=item.get("artistName").and_then(|v|v.as_str()).unwrap_or_default();
-        credit_match(identity,track,&song_identity(name,singer),lead_only)
+        let candidate=song_identity(name,singer);
+        if level==MatchLevel::Strict {credit_match(identity,track,&candidate,lead_only)} else {identity.0==candidate.0}
     }).cloned().collect::<Vec<_>>();
     let strict=pick(false);
-    if strict.is_empty(){pick(true)}else{strict}
+    if strict.is_empty() && level==MatchLevel::Strict {pick(true)}else{strict}
 }
 
 fn search(base:&str,track:&str,artist:&str)->Result<Vec<serde_json::Value>,FetchError> {
@@ -702,13 +836,17 @@ fn search(base:&str,track:&str,artist:&str)->Result<Vec<serde_json::Value>,Fetch
 }
 
 fn lyrics_from_items(items:&[serde_json::Value],track:&str,duration_secs:f64)->Result<Lyrics,FetchError> {
+    lyrics_from_items_level(items,track,duration_secs,MatchLevel::Strict)
+}
+
+fn lyrics_from_items_level(items:&[serde_json::Value],track:&str,duration_secs:f64,level:MatchLevel)->Result<Lyrics,FetchError> {
     // LRCLIB 同一首韩文、日文歌常同时有原文和罗马音版本：原文优先，其次时长更接近。
     let mut synced:Option<(Lyrics,(bool,f64))>=None;
     let mut plain:Option<(Lyrics,f64)>=None;
     for it in items {
         let d = it.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let score=if duration_secs>0.0{(d-duration_secs).abs()}else{0.0};
-        if duration_secs>0.0 && d>0.0 && score>(duration_secs*0.03).max(10.0){continue;}
+        if level!=MatchLevel::TitleOnly && duration_secs>0.0 && d>0.0 && score>(duration_secs*0.03).max(10.0){continue;}
         if let Some(raw)=it.get("syncedLyrics").and_then(|v|v.as_str()) {
             let parsed=parse_lrc(raw);
             let rank=(romanized(track,&parsed),score);
@@ -1347,5 +1485,97 @@ mod tests {
     #[test]
     fn urlencode_escapes_spaces_and_symbols() {
         assert_eq!(urlencode("a b&c"), "a%20b%26c");
+    }
+
+    fn serve_by_path(routes:Vec<(&'static str,&'static str,String)>)->(String,std::thread::JoinHandle<Vec<String>>) {
+        use std::{io::{Read,Write},net::TcpListener,sync::{Arc,Mutex}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let seen=Arc::new(Mutex::new(Vec::new()));
+        let recorded=seen.clone();
+        let worker=std::thread::spawn(move||{
+            for (_prefix,status,body) in routes {
+                let (mut stream,_)=listener.accept().unwrap();
+                let mut buf=[0;8192];
+                let n=stream.read(&mut buf).unwrap();
+                let request=String::from_utf8_lossy(&buf[..n]);
+                seen.lock().unwrap().push(request.split_whitespace().nth(1).unwrap_or("").to_string());
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            recorded.lock().unwrap().clone()
+        });
+        (base,worker)
+    }
+
+    #[test]
+    fn candidate_levels_relax_artist_then_duration() {
+        let items=serde_json::json!([
+            {"id":1,"name":"Track","artists":[{"name":"Other"}],"duration":120000},
+            {"id":2,"name":"Track","artists":[{"name":"Artist"}],"duration":180000}
+        ]);
+        let items=items.as_array().unwrap();
+        assert!(netease_candidates_level(items,"Track","Artist",120.0,MatchLevel::Strict).is_empty());
+        assert_eq!(netease_candidates_level(items,"Track","Artist",120.0,MatchLevel::TitleDuration),vec![1]);
+        assert_eq!(netease_candidates_level(items,"Track","Artist",120.0,MatchLevel::TitleOnly),vec![1,2]);
+    }
+
+    #[test]
+    fn kugou_online_fetch_reads_base64_lrc() {
+        use base64::Engine;
+        let lrc="[00:01.00]正确歌词\n[00:05.00]第二句";
+        let search=format!("<!--KG_TAG_RES_START-->{}",serde_json::json!({"data":{"info":[{"filename":"Artist - Track","hash":"abc123","duration":120,"singername":"Artist"}]}}));
+        let key=serde_json::json!({"status":200,"candidates":[{"id":"1","accesskey":"KEY"}]}).to_string();
+        let download=serde_json::json!({"status":200,"content":base64::engine::general_purpose::STANDARD.encode(lrc)}).to_string();
+        let (base,worker)=serve_by_path(vec![
+            ("/api/v3/lyric/search","200 OK",search),
+            ("/search","200 OK",key),
+            ("/download","200 OK",download),
+        ]);
+        let lyrics=fetch_kugou_level(KugouEndpoints{search:&base,key:&base,download:&base},"Track","Artist",120.0,MatchLevel::Strict).unwrap();
+        assert!(lyrics.synced);
+        assert_eq!(lyrics.lines[0].text,"正确歌词");worker.join().unwrap();
+    }
+
+    #[test]
+    fn online_priority_is_qq_netease_kugou() {
+        use base64::Engine;
+        let empty_qq=serde_json::json!({"code":0,"data":{"song":{"list":[]}}}).to_string();
+        let empty_netease=serde_json::json!({"code":200,"result":{"songs":[]}}).to_string();
+        let search=serde_json::json!({"data":{"info":[{"filename":"Artist - Track","hash":"abc123","duration":120}]}}).to_string();
+        let key=serde_json::json!({"status":200,"candidates":[{"id":"1","accesskey":"KEY"}]}).to_string();
+        let download=serde_json::json!({"status":200,"content":base64::engine::general_purpose::STANDARD.encode("[00:01.00]酷狗命中")}).to_string();
+        let (base,worker)=serve_by_path(vec![
+            ("/soso/fcgi-bin/client_search_cp","200 OK",empty_qq),
+            ("/api/search/get/web","200 OK",empty_netease.clone()),
+            ("/api/search/get/web","200 OK",empty_netease),
+            ("/api/v3/lyric/search","200 OK",search),
+            ("/search","200 OK",key),
+            ("/download","200 OK",download),
+        ]);
+        let endpoints=KugouEndpoints{search:&base,key:&base,download:&base};
+        let (result,_)=fetch_with_sources_detail_all(Some(&base),Some(&base),Some(endpoints),None,"Track","Artist",120.0);
+        assert_eq!(result.unwrap().lines[0].text,"酷狗命中");
+        let paths=worker.join().unwrap();
+        assert!(paths[0].starts_with("/soso/"),"QQ 音乐应最先查询");
+        let netease=paths.iter().position(|path|path.starts_with("/api/search/get/web")).unwrap();
+        let kugou=paths.iter().position(|path|path.starts_with("/api/v3/lyric/search")).unwrap();
+        assert!(netease<kugou,"网易云应先于酷狗");
+    }
+
+    #[test]
+    fn strict_failure_falls_back_to_title_duration() {
+        let search=serde_json::json!({"code":200,"result":{"songs":[{"id":1,"name":"Track","artists":[{"name":"Other"}],"duration":120000}]}}).to_string();
+        let lyric=serde_json::json!({"code":200,"lrc":{"lyric":"[00:01.00]降级命中"}}).to_string();
+        let (base,worker)=serve_by_path(vec![
+            ("/api/search/get/web","200 OK",search.clone()),
+            ("/api/search/get/web","200 OK",search.clone()),
+            ("/api/search/get/web","200 OK",search),
+            ("/api/song/lyric","200 OK",lyric),
+        ]);
+        let (result,_)=fetch_with_sources_detail_all(Some(&base),None,None,None,"Track","Artist",120.0);
+        assert_eq!(result.unwrap().lines[0].text,"降级命中");
+        let paths=worker.join().unwrap();
+        assert_eq!(paths.iter().filter(|path|path.starts_with("/api/search/get/web")).count(),3);
+        assert_eq!(paths.iter().filter(|path|path.starts_with("/api/song/lyric")).count(),1);
     }
 }
